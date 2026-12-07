@@ -66,7 +66,7 @@
   },
   "linux": {
     "artifactName": "${productName}-${env.GOLD_INSTALLER_VERSION}.${ext}",
-    "icon": "src/assets/img/gold.icns"
+    "icon": "src/assets/img/gold.png"
   },
   "deb": {
     "afterInstall": "../../../build_scripts/assets/deb/postinst.sh",

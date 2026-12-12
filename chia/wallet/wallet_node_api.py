@@ -26,7 +26,8 @@ class WalletNodeAPI:
     async def respond_removals(self, response: wallet_protocol.RespondRemovals, peer: WSGoldConnection):
         pass
 
-    async def reject_removals_request(self, response: wallet_protocol.RejectRemovalsRequest, peer: WSGoldConnection):
+    @api_request()
+    async def reject_removals_request(self, response: wallet_protocol.RejectRemovalsRequest):
         """
         The full node has rejected our request for removals.
         """

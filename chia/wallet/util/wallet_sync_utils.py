@@ -57,8 +57,8 @@ async def subscribe_to_phs(
     all_coins_state: Optional[RespondToPhUpdates] = await peer.call_api(
         FullNodeAPI.register_interest_in_puzzle_hash, msg, timeout=300
     )
-    if all_coins_state is None:
-        raise ValueError(f"None response from peer {peer.peer_info.host} for register_interest_in_puzzle_hash")
+    if not isinstance(all_coins_state, RespondToPhUpdates):
+        raise PeerRequestException(f"No puzzle-hash subscription response from {peer.peer_info.host}")
     return all_coins_state.coin_states
 
 
@@ -75,8 +75,8 @@ async def subscribe_to_coin_updates(
         FullNodeAPI.register_interest_in_coin, msg, timeout=300
     )
 
-    if all_coins_state is None:
-        raise ValueError(f"None response from peer {peer.peer_info.host} for register_interest_in_coin")
+    if not isinstance(all_coins_state, RespondToCoinUpdates):
+        raise PeerRequestException(f"No coin subscription response from {peer.peer_info.host}")
     return all_coins_state.coin_states
 
 
@@ -195,9 +195,18 @@ async def request_and_validate_removals(
     removals_res: Optional[Union[RespondRemovals, RejectRemovalsRequest]] = await peer.call_api(
         FullNodeAPI.request_removals, removals_request
     )
-    if removals_res is None or isinstance(removals_res, RejectRemovalsRequest):
+    if not isinstance(removals_res, RespondRemovals):
+        raise PeerRequestException(f"Removals unavailable from {peer.peer_info.host} at {height} ({header_hash.hex()})")
+    if removals_res.height != height or removals_res.header_hash != header_hash:
         return False
-    return validate_removals(removals_res.coins, removals_res.proofs, removals_root)
+    try:
+        return validate_removals(removals_res.coins, removals_res.proofs, removals_root)
+    except ValueError as error:
+        log.warning(
+            "Invalid removals proof from %s at %s (%s), root=%s: %s",
+            peer.peer_info.host, height, header_hash.hex(), removals_root.hex(), error,
+        )
+        return False
 
 
 async def request_and_validate_additions(
@@ -214,14 +223,27 @@ async def request_and_validate_additions(
     additions_res: Optional[Union[RespondAdditions, RejectAdditionsRequest]] = await peer.call_api(
         FullNodeAPI.request_additions, additions_request
     )
-    if additions_res is None or isinstance(additions_res, RejectAdditionsRequest):
+    if not isinstance(additions_res, RespondAdditions):
+        raise PeerRequestException(f"Additions unavailable from {peer.peer_info.host} at {height} ({header_hash.hex()})")
+    if additions_res.height != height or additions_res.header_hash != header_hash:
         return False
-    result: bool = validate_additions(
-        additions_res.coins,
-        additions_res.proofs,
-        additions_root,
-    )
-    peer_request_cache.add_to_additions_in_block(header_hash, puzzle_hash, height)
+    if additions_res.proofs is not None and (
+        len(additions_res.coins) != 1
+        or len(additions_res.proofs) != 1
+        or additions_res.coins[0][0] != puzzle_hash
+        or additions_res.proofs[0][0] != puzzle_hash
+    ):
+        return False
+    try:
+        result = validate_additions(additions_res.coins, additions_res.proofs, additions_root)
+    except ValueError as error:
+        log.warning(
+            "Invalid additions proof from %s at %s (%s), root=%s: %s",
+            peer.peer_info.host, height, header_hash.hex(), additions_root.hex(), error,
+        )
+        return False
+    if result:
+        peer_request_cache.add_to_additions_in_block(header_hash, puzzle_hash, height)
     return result
 
 

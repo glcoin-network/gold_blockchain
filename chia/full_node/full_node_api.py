@@ -1325,18 +1325,26 @@ class FullNodeAPI:
 
     @api_request()
     async def request_additions(self, request: wallet_protocol.RequestAdditions) -> Optional[Message]:
+        def reject() -> Message:
+            return make_msg(
+                ProtocolMessageTypes.reject_additions_request,
+                wallet_protocol.RejectAdditionsRequest(request.height, header_hash or bytes32(bytes(32))),
+            )
+
         if request.header_hash is None:
             header_hash: Optional[bytes32] = self.full_node.blockchain.height_to_hash(request.height)
         else:
             header_hash = request.header_hash
-        if header_hash is None:
-            raise ValueError(f"Block at height {request.height} not found")
+        if header_hash is None or self.full_node.blockchain.height_to_hash(request.height) != header_hash:
+            return reject()
 
-        # Note: this might return bad data if there is a reorg in this time
+        block = await self.full_node.block_store.get_full_block(header_hash)
+        if block is None or block.foliage_transaction_block is None:
+            return reject()
         additions = await self.full_node.coin_store.get_coins_added_at_height(request.height)
 
         if self.full_node.blockchain.height_to_hash(request.height) != header_hash:
-            raise ValueError(f"Block {header_hash} no longer in chain, or invalid header_hash")
+            return reject()
 
         puzzlehash_coins_map: Dict[bytes32, List[Coin]] = {}
         for coin_record in additions:
@@ -1348,20 +1356,23 @@ class FullNodeAPI:
         coins_map: List[Tuple[bytes32, List[Coin]]] = []
         proofs_map: List[Tuple[bytes32, bytes, Optional[bytes]]] = []
 
+        # Never serve coin-store data under a header that does not commit to it.
+        leafs: List[bytes32] = []
+        for puzzle, coins in puzzlehash_coins_map.items():
+            leafs.append(puzzle)
+            leafs.append(hash_coin_ids([c.name() for c in coins]))
+        addition_merkle_set = MerkleSet(leafs)
+        if addition_merkle_set.get_root() != block.foliage_transaction_block.additions_root:
+            self.log.warning(
+                "Additions root mismatch at %s (%s); refusing to serve proof", request.height, header_hash.hex(),
+            )
+            return reject()
+
         if request.puzzle_hashes is None:
             for puzzle_hash, coins in puzzlehash_coins_map.items():
                 coins_map.append((puzzle_hash, coins))
             response = wallet_protocol.RespondAdditions(request.height, header_hash, coins_map, None)
         else:
-            # Create addition Merkle set
-            # Addition Merkle set contains puzzlehash and hash of all coins with that puzzlehash
-            leafs: List[bytes32] = []
-            for puzzle, coins in puzzlehash_coins_map.items():
-                leafs.append(puzzle)
-                leafs.append(hash_coin_ids([c.name() for c in coins]))
-
-            addition_merkle_set = MerkleSet(leafs)
-
             for puzzle_hash in request.puzzle_hashes:
                 # This is a proof of inclusion if it's in (result==True), or exclusion of it's not in
                 result, proof = addition_merkle_set.is_included_already_hashed(puzzle_hash)
@@ -1403,7 +1414,10 @@ class FullNodeAPI:
         all_removals: List[CoinRecord] = await self.full_node.coin_store.get_coins_removed_at_height(block.height)
 
         if self.full_node.blockchain.height_to_hash(block.height) != request.header_hash:
-            raise ValueError(f"Block {block.header_hash} no longer in chain")
+            return make_msg(
+                ProtocolMessageTypes.reject_removals_request,
+                wallet_protocol.RejectRemovalsRequest(request.height, request.header_hash),
+            )
 
         all_removals_dict: Dict[bytes32, Coin] = {}
         for coin_record in all_removals:

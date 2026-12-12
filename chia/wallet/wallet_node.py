@@ -679,6 +679,10 @@ class WalletNode:
             except asyncio.CancelledError:
                 self.log.info("Queue task cancelled, exiting.")
                 raise
+            except PeerRequestException as error:
+                self.log.warning("Wallet sync request failed: %s", error)
+                if peer is not None and not peer.closed:
+                    await peer.close(10)
             except Exception as e:
                 self.log.error(f"Exception handling {item}, {e} {traceback.format_exc()}")
                 if peer is not None:
@@ -1010,6 +1014,11 @@ class WalletNode:
             except asyncio.CancelledError:
                 batch_failed = True
                 raise
+            except PeerRequestException as error:
+                batch_failed = True
+                if not peer.closed:
+                    self.log.warning("Wallet history request failed: %s", error)
+                    await peer.close(10)
             except Exception as e:
                 batch_failed = True
                 tb = traceback.format_exc()

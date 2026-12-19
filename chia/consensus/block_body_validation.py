@@ -441,7 +441,27 @@ async def validate_block_body(
         # This coin is not in the current heaviest chain, so it must be in the fork
         if rem not in fork_info.additions_since_fork:
             # Check for spending a coin that does not exist in this fork
-            log.error(f"Err.UNKNOWN_UNSPENT: COIN ID: {rem} fork_info: {fork_info}")
+            batch_record = next((record for record in unspent_records if record.name == rem), None)
+            tx_hash = block.foliage.foliage_transaction_block_hash
+            log.error(
+                "Err.UNKNOWN_UNSPENT: COIN ID: %s block_kind=%s height=%s header_hash=%s parent_hash=%s "
+                "unfinished_reward_hash=%s tx_foliage_hash=%s fork_height=%s local_peak_height=%s "
+                "batch_requested=%s batch_returned=%s batch_found=%s confirmed_height=%s spent_height=%s",
+                rem.hex(),
+                "full" if isinstance(block, FullBlock) else "unfinished",
+                height,
+                block.header_hash.hex() if isinstance(block, FullBlock) else None,
+                block.prev_header_hash.hex(),
+                block.foliage.foliage_block_data.unfinished_reward_block_hash.hex(),
+                tx_hash.hex() if tx_hash is not None else None,
+                fork_info.fork_height,
+                peak.height if peak is not None else None,
+                len(removals_from_db),
+                len(unspent_records),
+                batch_record is not None,
+                batch_record.confirmed_block_index if batch_record is not None else None,
+                batch_record.spent_block_index if batch_record is not None else None,
+            )
             return Err.UNKNOWN_UNSPENT, None
         addition: ForkAdd = fork_info.additions_since_fork[rem]
         new_coin_record: CoinRecord = CoinRecord(

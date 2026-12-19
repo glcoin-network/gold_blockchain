@@ -155,20 +155,16 @@ class CoinStore:
         coins: List[CoinRecord] = []
 
         async with self.db_wrapper.reader_no_transaction() as conn:
-            cursors: List[Cursor] = []
             for batch in to_batches(names, SQLITE_MAX_VARIABLE_NUMBER):
                 names_db: Tuple[Any, ...] = tuple(batch.entries)
-                cursors.append(
-                    await conn.execute(
-                        f"SELECT confirmed_index, spent_index, coinbase, puzzle_hash, "
-                        f"coin_parent, amount, timestamp FROM coin_record "
-                        f'WHERE coin_name in ({",".join(["?"] * len(names_db))}) ',
-                        names_db,
-                    )
+                # Finish the SELECT in the SQLite worker before reusing this pooled connection.
+                rows = await conn.execute_fetchall(
+                    "SELECT confirmed_index, spent_index, coinbase, puzzle_hash, "
+                    "coin_parent, amount, timestamp FROM coin_record "
+                    f'WHERE coin_name in ({",".join(["?"] * len(names_db))})',
+                    names_db,
                 )
-
-            for cursor in cursors:
-                for row in await cursor.fetchall():
+                for row in rows:
                     coin = self.row_to_coin(row)
                     record = CoinRecord(coin, row[0], row[1], row[2], row[6])
                     coins.append(record)

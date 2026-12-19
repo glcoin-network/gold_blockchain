@@ -396,6 +396,83 @@ class CandidateRefreshFlowTest(unittest.IsolatedAsyncioTestCase):
         )), self.peer)
         self.node.add_unfinished_block.assert_awaited_once()
 
+    def transaction_candidate_with_new_timestamp(self):
+        original = self.fixture.original
+        assert original.foliage_transaction_block is not None
+        tx = original.foliage_transaction_block.replace(timestamp=uint64(58))
+        return original.replace(
+            foliage_transaction_block=tx,
+            foliage=original.foliage.replace(foliage_transaction_block_hash=tx.get_hash()),
+        )
+
+    @staticmethod
+    def sign_candidate(candidate):
+        assert candidate.foliage.foliage_transaction_block_hash is not None
+        return bytes(farmer_protocol.SignedValues(
+            QUALITY,
+            AugSchemeMPL.sign(SK, candidate.foliage.foliage_block_data.get_hash()),
+            AugSchemeMPL.sign(SK, candidate.foliage.foliage_transaction_block_hash),
+        ))
+
+    async def test_late_transaction_signature_cannot_be_used_for_new_timestamp(self):
+        self.parent = self.fixture.old_parent
+        original = self.fixture.original
+        latest = self.transaction_candidate_with_new_timestamp()
+        self.assertEqual(original.foliage.foliage_block_data, latest.foliage.foliage_block_data)
+        self.assertNotEqual(
+            original.foliage.foliage_transaction_block_hash, latest.foliage.foliage_transaction_block_hash,
+        )
+        self.store.add_candidate_block(QUALITY, uint32(1), latest)
+        self.store.add_candidate_block(QUALITY, uint32(1), original, backup=True)
+
+        await self.api.signed_values(self.sign_candidate(original), self.peer)
+        self.node.add_unfinished_block.assert_not_awaited()
+        self.assertEqual(self.store.get_candidate_block(QUALITY)[1], latest)
+        self.assertEqual(self.store.get_candidate_block(QUALITY, backup=True)[1], original)
+        self.peer.send_message.assert_not_awaited()
+
+        await self.api.signed_values(self.sign_candidate(latest), self.peer)
+        self.node.add_unfinished_block.assert_awaited_once()
+        published = self.node.add_unfinished_block.call_args.args[0]
+        self.assertEqual(published.foliage_transaction_block, latest.foliage_transaction_block)
+        self.assertTrue(AugSchemeMPL.verify(
+            PK, latest.foliage.foliage_transaction_block_hash, published.foliage.foliage_transaction_block_signature,
+        ))
+
+    async def test_failed_old_candidate_cannot_promote_new_candidates_backup(self):
+        self.parent = self.fixture.old_parent
+        original = self.fixture.original
+        latest = self.transaction_candidate_with_new_timestamp()
+
+        async def fail_after_replacement(*args):
+            self.store.add_candidate_block(QUALITY, uint32(1), latest)
+            self.store.add_candidate_block(QUALITY, uint32(1), original, backup=True)
+            raise ValueError("fixture validation failed after replacement")
+
+        self.node.add_unfinished_block.side_effect = fail_after_replacement
+        await self.api.signed_values(self.sign_candidate(original), self.peer)
+        self.assertEqual(self.store.get_candidate_block(QUALITY)[1], latest)
+        self.assertEqual(self.store.get_candidate_block(QUALITY, backup=True)[1], original)
+        self.peer.send_message.assert_not_awaited()
+
+    async def test_current_validation_failure_still_requests_backup_signatures(self):
+        self.parent = self.fixture.old_parent
+        original = self.fixture.original
+        backup = self.transaction_candidate_with_new_timestamp()
+        self.store.add_candidate_block(QUALITY, uint32(1), backup, backup=True)
+        self.node.add_unfinished_block.side_effect = [ValueError("fixture validation failure"), None]
+
+        with self.assertLogs(self.node.log, level="ERROR"):
+            await self.api.signed_values(self.sign_candidate(original), self.peer)
+        self.assertEqual(self.store.get_candidate_block(QUALITY)[1], backup)
+        self.assertIsNone(self.store.get_candidate_block(QUALITY, backup=True))
+        self.peer.send_message.assert_awaited_once()
+        request = farmer_protocol.RequestSignedValues.from_bytes(self.peer.send_message.call_args.args[0].data)
+        self.assertEqual(request.foliage_transaction_block_hash, backup.foliage.foliage_transaction_block_hash)
+
+        await self.api.signed_values(self.sign_candidate(backup), self.peer)
+        self.assertEqual(self.node.add_unfinished_block.await_count, 2)
+
     async def test_end_of_slot_during_refresh_requests_another_pass(self):
         calls = 0
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -32,25 +33,22 @@ from chia.util.log_exceptions import log_exceptions
 from chia.util.math import make_monotonically_decreasing
 from chia.util.ws_message import WsRpcMessage, create_payload_dict
 
+log = logging.getLogger(__name__)
+
 
 def coin_record_dict_backwards_compat(coin_record: Dict[str, Any]) -> Dict[str, bool]:
     coin_record["spent"] = coin_record["spent_block_index"] > 0
     return coin_record
 
 
-async def get_nearest_transaction_block(blockchain: Blockchain, block: BlockRecord) -> BlockRecord:
+async def get_nearest_transaction_block(blockchain: Blockchain, block: BlockRecord) -> Optional[BlockRecord]:
     if block.is_transaction_block:
         return block
 
     prev_hash = blockchain.height_to_hash(block.prev_transaction_block_height)
-    # Genesis block is a transaction block, so theoretically `prev_hash` of all blocks
-    # other than genesis block cannot be `None`.
-    assert prev_hash
-
-    tb = await blockchain.get_block_record_from_db(prev_hash)
-    assert tb
-
-    return tb
+    if prev_hash is None:
+        return None
+    return await blockchain.get_block_record_from_db(prev_hash)
 
 
 async def get_average_block_time(
@@ -59,26 +57,29 @@ async def get_average_block_time(
     height_distance: int,
 ) -> Optional[uint32]:
     newer_block = await get_nearest_transaction_block(blockchain, base_block)
-    if newer_block.height < 1:
+    if newer_block is None or newer_block.height < 1:
         return None
 
     prev_height = uint32(max(1, newer_block.height - height_distance))
     prev_hash = blockchain.height_to_hash(prev_height)
-    assert prev_hash
+    if prev_hash is None:
+        return None
     prev_block = await blockchain.get_block_record_from_db(prev_hash)
-    assert prev_block
-
-    older_block = await get_nearest_transaction_block(blockchain, prev_block)
-
-    assert newer_block.timestamp is not None and older_block.timestamp is not None
-
-    if newer_block.height == older_block.height:  # small chain not long enough to have a block in between
+    if prev_block is None:
         return None
 
-    average_block_time = uint32(
-        (newer_block.timestamp - older_block.timestamp) / (newer_block.height - older_block.height)
-    )
-    return average_block_time
+    older_block = await get_nearest_transaction_block(blockchain, prev_block)
+    if older_block is None or older_block.height >= newer_block.height:
+        return None
+    if newer_block.timestamp is None or older_block.timestamp is None or newer_block.timestamp < older_block.timestamp:
+        return None
+    if (
+        blockchain.height_to_hash(base_block.height) != base_block.header_hash
+        or blockchain.height_to_hash(newer_block.height) != newer_block.header_hash
+        or blockchain.height_to_hash(older_block.height) != older_block.header_hash
+    ):
+        return None
+    return uint32((newer_block.timestamp - older_block.timestamp) // (newer_block.height - older_block.height))
 
 
 class FullNodeRpcApi:
@@ -223,18 +224,22 @@ class FullNodeRpcApi:
             sync_progress_height = uint32(0)
 
         average_block_time: Optional[uint32] = None
+        space = uint128(0)
         if peak is not None and peak.height > 1:
-            newer_block_hex = peak.header_hash.hex()
-            # Average over the last day
-            header_hash = self.service.blockchain.height_to_hash(uint32(max(1, peak.height - 4608)))
-            assert header_hash is not None
-            older_block_hex = header_hash.hex()
-            space = await self.get_network_space(
-                {"newer_block_header_hash": newer_block_hex, "older_block_header_hash": older_block_hex}
-            )
-            average_block_time = await get_average_block_time(self.service.blockchain, peak, 4608)
-        else:
-            space = {"space": uint128(0)}
+            blockchain = self.service.blockchain
+            older_height = uint32(max(1, peak.height - 4608))
+            older_hash = blockchain.height_to_hash(older_height)
+            older_block = None if older_hash is None else await blockchain.get_block_record_from_db(older_hash)
+            if older_block is None:
+                log.debug("Network space unavailable: missing block at height %s, hash %s", older_height, older_hash)
+            elif (
+                blockchain.height_to_hash(peak.height) == peak.header_hash
+                and blockchain.height_to_hash(older_height) == older_hash
+                and peak.weight > older_block.weight
+                and peak.total_iters > older_block.total_iters
+            ):
+                space = self._estimate_network_space(peak, older_block)
+            average_block_time = await get_average_block_time(blockchain, peak, 4608)
 
         if self.service.mempool_manager is not None:
             mempool_size = self.service.mempool_manager.mempool.size()
@@ -256,7 +261,6 @@ class FullNodeRpcApi:
             is_connected = False
         synced = await self.service.synced() and is_connected
 
-        assert space is not None
         response = {
             "blockchain_state": {
                 "peak": peak,
@@ -269,7 +273,7 @@ class FullNodeRpcApi:
                 },
                 "difficulty": difficulty,
                 "sub_slot_iters": sub_slot_iters,
-                "space": space["space"],
+                "space": space,
                 "average_block_time": average_block_time,
                 "mempool_size": mempool_size,
                 "mempool_cost": mempool_cost,
@@ -583,16 +587,17 @@ class FullNodeRpcApi:
         newer_block_bytes = bytes32.from_hexstr(newer_block_hex)
         older_block_bytes = bytes32.from_hexstr(older_block_hex)
 
-        newer_block = await self.service.block_store.get_block_record(newer_block_bytes)
+        newer_block = await self.service.blockchain.get_block_record_from_db(newer_block_bytes)
         if newer_block is None:
-            # It's possible that the peak block has not yet been committed to the DB, so as a fallback, check memory
-            try:
-                newer_block = self.service.blockchain.block_record(newer_block_bytes)
-            except KeyError:
-                raise ValueError(f"Newer block {newer_block_hex} not found")
-        older_block = await self.service.block_store.get_block_record(older_block_bytes)
+            raise ValueError(f"Newer block {newer_block_hex} not found")
+        older_block = await self.service.blockchain.get_block_record_from_db(older_block_bytes)
         if older_block is None:
             raise ValueError(f"Older block {older_block_hex} not found")
+        if newer_block.weight <= older_block.weight or newer_block.total_iters <= older_block.total_iters:
+            raise ValueError("Newer block must have greater weight and total iterations")
+        return {"space": self._estimate_network_space(newer_block, older_block)}
+
+    def _estimate_network_space(self, newer_block: BlockRecord, older_block: BlockRecord) -> uint128:
         delta_weight = newer_block.weight - older_block.weight
 
         plot_filter_size = calculate_prefix_bits(self.service.constants, newer_block.height)
@@ -606,7 +611,7 @@ class FullNodeRpcApi:
             * additional_difficulty_constant
             * eligible_plots_filter_multiplier
         )
-        return {"space": uint128(int(network_space_bytes_estimate))}
+        return uint128(int(network_space_bytes_estimate))
 
     async def get_coin_records_by_puzzle_hash(self, request: Dict[str, Any]) -> EndpointResult:
         """

@@ -63,6 +63,7 @@ from chia.types.transaction_queue_entry import TransactionQueueEntry
 from chia.types.unfinished_block import UnfinishedBlock
 from chia.util.api_decorators import api_request
 from chia.util.db_wrapper import SQLITE_MAX_VARIABLE_NUMBER
+from chia.util.errors import ConsensusError, Err
 from chia.util.full_block_utils import header_block_from_block
 from chia.util.generator_tools import get_block_header, tx_removals_and_additions
 from chia.util.hash import std_hash
@@ -627,9 +628,21 @@ class FullNodeAPI:
     ) -> Optional[Message]:
         if self.full_node.sync_store.get_sync_mode():
             return None
-        await self.full_node.add_unfinished_block(
-            respond_unfinished_block.unfinished_block, peer, block_bytes=respond_unfinished_block_bytes
-        )
+        block = respond_unfinished_block.unfinished_block
+        try:
+            await self.full_node.add_unfinished_block(block, peer, block_bytes=respond_unfinished_block_bytes)
+        except ConsensusError as error:
+            if error.code != Err.UNKNOWN_UNSPENT:
+                raise
+            # A relayed candidate can fail against our coin view. Reject it without losing the relay.
+            self.log.warning(
+                "Rejected unfinished block: error=%s reward_hash=%s tx_foliage_hash=%s parent_hash=%s peer=%s",
+                error.code.name,
+                block.reward_chain_block.get_hash().hex(),
+                block.foliage.foliage_transaction_block_hash,
+                block.prev_header_hash.hex(),
+                peer.peer_info,
+            )
         return None
 
     @api_request(peer_required=True)
@@ -850,7 +863,9 @@ class FullNodeAPI:
         if self.full_node.sync_store.get_sync_mode():
             return None
 
+        started = time.monotonic()
         async with self.full_node.timelord_lock:
+            timelord_wait = time.monotonic() - started
             sp_vdfs: Optional[SignagePoint] = self.full_node.full_node_store.get_signage_point(
                 request.challenge_chain_sp
             )
@@ -895,7 +910,9 @@ class FullNodeAPI:
             block_generator: Optional[BlockGenerator] = None
             additions: Optional[List[Coin]] = []
             removals: Optional[List[Coin]] = []
+            lock_started = time.monotonic()
             async with self.full_node.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.high):
+                blockchain_wait = time.monotonic() - lock_started
                 peak: Optional[BlockRecord] = self.full_node.blockchain.get_peak()
 
                 # Checks that the proof of space is valid
@@ -995,6 +1012,17 @@ class FullNodeAPI:
                     self.log.warning("Did not find a previous block with the correct reward chain hash")
                     return None
 
+            store = self.full_node.full_node_store
+            existing = store.get_candidate_block(quality_string)
+            parent_hash = self.full_node.constants.GENESIS_CHALLENGE if prev_b is None else prev_b.header_hash
+            if (
+                existing is not None
+                and existing[1].prev_header_hash == parent_hash
+                and store.candidate_signing_peers.get(quality_string) == peer.peer_node_id
+            ):
+                # Rebuilding the same proof would change its timestamp while the old signature is in flight.
+                return None
+
             try:
                 finished_sub_slots: Optional[List[EndOfSubSlotBundle]] = (
                     self.full_node.full_node_store.get_finished_sub_slots(
@@ -1014,6 +1042,7 @@ class FullNodeAPI:
             except ValueError as e:
                 self.log.warning(f"Value Error: {e}")
                 return None
+            staking_started = time.monotonic()
             if prev_b is None:
                 pool_target = PoolTarget(
                     self.full_node.constants.GENESIS_PRE_FARM_POOL_PUZZLE_HASH,
@@ -1033,6 +1062,7 @@ class FullNodeAPI:
                 difficulty_coeff = await self.full_node.blockchain.get_farmer_difficulty_coeff(
                     request.proof_of_space.farmer_public_key, prev_b.height, parent_hash=prev_b.header_hash
                 )
+            staking_elapsed = time.monotonic() - staking_started
 
             if peak is None or peak.height <= self.full_node.constants.MAX_SUB_SLOT_BLOCKS:
                 difficulty = self.full_node.constants.DIFFICULTY_STARTING
@@ -1100,8 +1130,9 @@ class FullNodeAPI:
             self.log.info("Made the unfinished block")
             height = uint32(0) if prev_b is None else uint32(prev_b.height + 1)
             self.log.debug(f"[debug] creating block {height} {difficulty_coeff}")
-            self.full_node.full_node_store.add_candidate_block(quality_string, height, unfinished_block)
-            self.full_node.full_node_store.candidate_signing_peers[quality_string] = peer.peer_node_id
+            store.add_candidate_block(quality_string, height, unfinished_block)
+            store.candidate_backup_blocks.pop(quality_string, None)
+            store.candidate_signing_peers[quality_string] = peer.peer_node_id
 
             foliage_sb_data_hash = unfinished_block.foliage.foliage_block_data.get_hash()
             if unfinished_block.is_transaction_block():
@@ -1127,8 +1158,6 @@ class FullNodeAPI:
                 foliage_transaction_block_data=foliage_transaction_block_data,
                 rc_block_unfinished=rc_block_unfinished,
             )
-            await peer.send_message(make_msg(ProtocolMessageTypes.request_signed_values, message))
-
             # Adds backup in case the first one fails
             if unfinished_block.is_transaction_block() and unfinished_block.transactions_generator is not None:
                 unfinished_block_backup = create_unfinished_block(
@@ -1156,9 +1185,16 @@ class FullNodeAPI:
                     finished_sub_slots,
                 )
 
-                self.full_node.full_node_store.add_candidate_block(
-                    quality_string, height, unfinished_block_backup, backup=True
-                )
+                store.add_candidate_block(quality_string, height, unfinished_block_backup, backup=True)
+
+            if not await peer.send_message(make_msg(ProtocolMessageTypes.request_signed_values, message)):
+                store.candidate_signing_peers.pop(quality_string, None)
+            self.log.info(
+                "Candidate signature request: sp=%s elapsed=%.3fs timelord_wait=%.3fs "
+                "blockchain_wait=%.3fs staking=%.3fs",
+                request.challenge_chain_sp.hex(), time.monotonic() - started,
+                timelord_wait, blockchain_wait, staking_elapsed,
+            )
         return None
 
     @api_request(peer_required=True)
@@ -1170,34 +1206,46 @@ class FullNodeAPI:
         block, which only needs a Proof of Time to be finished. If the signature is valid,
         we call the unfinished_block routine.
         """
-        candidate_tuple: Optional[Tuple[uint32, UnfinishedBlock]] = self.full_node.full_node_store.get_candidate_block(
-            farmer_request.quality_string
-        )
+        store = self.full_node.full_node_store
+        quality = farmer_request.quality_string
+        candidate_tuple = store.get_candidate_block(quality)
 
         if candidate_tuple is None:
-            self.log.warning(f"Quality string {farmer_request.quality_string} not found in database")
+            self.log.warning(f"Quality string {quality} not found in database")
             return None
-        if await self.full_node.refresh_candidate_block(farmer_request.quality_string):
+        if await self.full_node.refresh_candidate_block(quality):
             return None
         # A peak refresh can replace the candidate while we wait for its lock.
-        candidate_tuple = self.full_node.full_node_store.get_candidate_block(farmer_request.quality_string)
+        candidate_tuple = store.get_candidate_block(quality)
         if candidate_tuple is None:
             return None
-        height, candidate = candidate_tuple
+        _, candidate = candidate_tuple
 
+        plot_public_key = candidate.reward_chain_block.proof_of_space.plot_public_key
+        foliage = candidate.foliage
         if not AugSchemeMPL.verify(
-            candidate.reward_chain_block.proof_of_space.plot_public_key,
-            candidate.foliage.foliage_block_data.get_hash(),
+            plot_public_key,
+            foliage.foliage_block_data.get_hash(),
             farmer_request.foliage_block_data_signature,
         ):
-            self.log.warning("Signature not valid. There might be a collision in plots. Ignore this during tests.")
+            self.log.debug("Ignoring foliage signature that does not match candidate %s", quality)
             return None
 
-        fsb2 = candidate.foliage.replace(foliage_block_data_signature=farmer_request.foliage_block_data_signature)
-        if candidate.is_transaction_block():
-            fsb2 = fsb2.replace(foliage_transaction_block_signature=farmer_request.foliage_transaction_block_signature)
+        transaction_hash = foliage.foliage_transaction_block_hash
+        if transaction_hash is not None:
+            # The same proof and foliage data can be reused with a different transaction timestamp.
+            if not AugSchemeMPL.verify(
+                plot_public_key, transaction_hash, farmer_request.foliage_transaction_block_signature
+            ):
+                self.log.debug("Ignoring transaction signature that does not match candidate %s", quality)
+                return None
+            foliage = foliage.replace(
+                foliage_transaction_block_signature=farmer_request.foliage_transaction_block_signature
+            )
 
-        new_candidate = candidate.replace(foliage=fsb2)
+        new_candidate = candidate.replace(
+            foliage=foliage.replace(foliage_block_data_signature=farmer_request.foliage_block_data_signature)
+        )
         if not self.full_node.has_valid_pool_sig(new_candidate):
             self.log.warning("Trying to make a pre-farm block but height is not 0")
             return None
@@ -1206,20 +1254,19 @@ class FullNodeAPI:
         try:
             await self.full_node.add_unfinished_block(new_candidate, None, True)
         except Exception as e:
-            # If we have an error with this block, try making an empty block
+            if store.get_candidate_block(quality) is not candidate_tuple:
+                self.log.debug("Candidate %s was replaced during validation: %s", quality, e)
+                return None
+            # If we have an error with this block, try making an empty block.
             self.full_node.log.error(f"Error farming block {e} {new_candidate}")
-            candidate_tuple = self.full_node.full_node_store.get_candidate_block(
-                farmer_request.quality_string, backup=True
-            )
+            candidate_tuple = store.candidate_backup_blocks.pop(quality, None)
             if candidate_tuple is not None:
                 height, unfinished_block = candidate_tuple
-                self.full_node.full_node_store.add_candidate_block(
-                    farmer_request.quality_string, height, unfinished_block, False
-                )
+                store.add_candidate_block(quality, height, unfinished_block)
                 # All unfinished blocks that we create will have the foliage transaction block and hash
                 assert unfinished_block.foliage.foliage_transaction_block_hash is not None
                 message = farmer_protocol.RequestSignedValues(
-                    farmer_request.quality_string,
+                    quality,
                     unfinished_block.foliage.foliage_block_data.get_hash(),
                     unfinished_block.foliage.foliage_transaction_block_hash,
                 )
@@ -1681,12 +1728,17 @@ class FullNodeAPI:
 
     @api_request()
     async def request_stakings(self, request: farmer_protocol.RequestStakings) -> Message:
-        stakings = []
-        for pk in request.public_keys:
-            difficulty_coeff = await self.full_node.blockchain.get_farmer_difficulty_coeff(
-                pk, request.height
-            )
-            stakings.append((pk, str(difficulty_coeff)))
+        started = time.monotonic()
+        coefficients = await self.full_node.blockchain.get_farmer_staking_coefficients(
+            request.public_keys, request.height
+        )
+        stakings = [(pk, str(coeff)) for pk, coeff in zip(request.public_keys, coefficients)]
+        elapsed = time.monotonic() - started
+        self.log.log(
+            logging.WARNING if elapsed > 1 else logging.DEBUG,
+            "Farmer staking query: keys=%s height=%s elapsed=%.3fs",
+            len(request.public_keys), request.height, elapsed,
+        )
         msg = make_msg(ProtocolMessageTypes.respond_stakings, farmer_protocol.FarmerStakings(stakings=stakings))
         return msg
 

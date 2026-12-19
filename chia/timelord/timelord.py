@@ -316,6 +316,28 @@ class Timelord:
             return new_block_iters
         return None
 
+    def _is_future_overflow_candidate(
+        self, block: timelord_protocol.NewUnfinishedBlockTimelord, block_ip_iters: Optional[uint64] = None
+    ) -> bool:
+        """Only wait when the signed infusion belongs to the next sub-slot."""
+        assert self.last_state is not None
+        if not is_overflow_block(self.constants, block.reward_chain_block.signage_point_index):
+            return False
+        if block.reward_chain_block.total_iters <= self.last_state.get_total_iters():
+            return False
+        if block_ip_iters is None:
+            try:
+                _, block_ip_iters = iters_from_block(
+                    self.constants, block.reward_chain_block, self.last_state.get_sub_slot_iters(),
+                    self.last_state.get_difficulty(), self.get_height(), Decimal(block.difficulty_coeff),
+                )
+            except Exception:
+                return False
+        slot_start = self.last_state.get_total_iters() - self.last_state.get_last_ip()
+        return block.reward_chain_block.total_iters == (
+            slot_start + self.last_state.get_sub_slot_iters() + block_ip_iters
+        )
+
     def _retire_candidate(self, reward_hash: bytes32) -> None:
         self.unfinished_blocks = [
             block for block in self.unfinished_blocks if block.reward_chain_block.get_hash() != reward_hash
@@ -354,21 +376,35 @@ class Timelord:
             self.iters_to_submit[chain] = []
             self.iters_submitted[chain] = []
         self.iteration_to_proof_type = {}
+        future_overflow_blocks = []
+        seen_candidates = set()
         if not only_eos:
             for block in self.unfinished_blocks + self.overflow_blocks:
+                reward_hash = block.reward_chain_block.get_hash()
+                if reward_hash in seen_candidates:
+                    continue
+                seen_candidates.add(reward_hash)
+                if block.reward_chain_block.total_iters <= self.last_state.get_total_iters():
+                    log.debug("Discarding expired candidate %s at height %s", reward_hash.hex(), self.get_height())
+                    continue
                 new_block_iters: Optional[uint64] = self._can_infuse_unfinished_block(block)
-                # Does not add duplicates, or blocks that we cannot infuse
-                if new_block_iters and new_block_iters not in self.iters_to_submit[Chain.CHALLENGE_CHAIN]:
+                if new_block_iters:
                     if block not in self.unfinished_blocks:
                         self.total_unfinished += 1
                     new_unfinished_blocks.append(block)
+                    # Distinct candidates may share an IP; submit its VDF work once.
+                    if new_block_iters in self.iters_to_submit[Chain.CHALLENGE_CHAIN]:
+                        continue
                     for chain in [Chain.REWARD_CHAIN, Chain.CHALLENGE_CHAIN]:
                         self.iters_to_submit[chain].append(new_block_iters)
                     if self.last_state.get_deficit() < self.constants.MIN_BLOCKS_PER_CHALLENGE_BLOCK:
                         self.iters_to_submit[Chain.INFUSED_CHALLENGE_CHAIN].append(new_block_iters)
                     self.iteration_to_proof_type[new_block_iters] = IterationType.INFUSION_POINT
-        # Remove all unfinished blocks that have already passed.
+                elif self._is_future_overflow_candidate(block):
+                    future_overflow_blocks.append(block)
         self.unfinished_blocks = new_unfinished_blocks
+        if not only_eos:
+            self.overflow_blocks = future_overflow_blocks
         # Signage points.
         if not only_eos and len(self.signage_point_iters) > 0:
             count_signage = 0

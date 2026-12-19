@@ -158,38 +158,40 @@ class Service(Generic[_T_RpcServiceProtocol, _T_ApiProtocol, _T_RpcApiProtocol])
         self.stop_requested = asyncio.Event()
 
     async def _connect_peers_task_handler(self) -> None:
-        resolved_peers: Dict[UnresolvedPeerInfo, PeerInfo] = {}
         prefer_ipv6 = self.config.get("prefer_ipv6", False)
-        while True:
-            for unresolved in self._connect_peers:
-                resolved = resolved_peers.get(unresolved)
-                if resolved is None:
-                    try:
+        workers: Dict[UnresolvedPeerInfo, asyncio.Task[None]] = {}
+        connecting: Set[PeerInfo] = set()
+
+        async def retry_peer(unresolved: UnresolvedPeerInfo) -> None:
+            resolved: Optional[PeerInfo] = None
+            while True:
+                with log_exceptions(self._log, consume=True, message=f"Connecting to configured peer {unresolved}"):
+                    if resolved is None:
                         resolved = PeerInfo(await resolve(unresolved.host, prefer_ipv6=prefer_ipv6), unresolved.port)
-                    except Exception as e:
-                        self._log.warning(f"Failed to resolve {unresolved.host}: {e}")
-                        continue
-                    self._log.info(f"Add resolved {resolved}")
-                    resolved_peers[unresolved] = resolved
+                        self._log.debug("Resolved configured peer %s to %s", unresolved.host, resolved)
 
-                if any(connection.peer_info == resolved for connection in self._server.all_connections.values()):
-                    continue
+                    if resolved not in connecting and not self._server.is_duplicate_or_self_connection(resolved):
+                        connecting.add(resolved)
+                        try:
+                            # Full nodes publish their current peak from the service callback.
+                            connected = await self._server.start_client(resolved, self._on_connect_callback)
+                        finally:
+                            connecting.remove(resolved)
+                        if not connected:
+                            self._log.info("Failed to connect to configured peer %s (%s)", unresolved.host, resolved)
+                            resolved = None
+                await asyncio.sleep(self.reconnect_retry_seconds)
 
-                if not await self._server.start_client(resolved, None):
-                    self._log.info(f"Failed to connect to {resolved}")
-                    # Re-resolve to make sure the IP didn't change, this helps for example to keep dyndns hostnames
-                    # up to date.
-                    try:
-                        resolved_new = PeerInfo(
-                            await resolve(unresolved.host, prefer_ipv6=prefer_ipv6), unresolved.port
-                        )
-                    except Exception as e:
-                        self._log.warning(f"Failed to resolve after connection failure {unresolved.host}: {e}")
-                        continue
-                    if resolved_new != resolved:
-                        self._log.info(f"Host {unresolved.host} changed from {resolved} to {resolved_new}")
-                        resolved_peers[unresolved] = resolved_new
-            await asyncio.sleep(self.reconnect_retry_seconds)
+        try:
+            while True:
+                for peer in self._connect_peers:
+                    if peer not in workers:
+                        workers[peer] = asyncio.create_task(retry_peer(peer))
+                await asyncio.sleep(self.reconnect_retry_seconds)
+        finally:
+            for worker in workers.values():
+                worker.cancel()
+            await asyncio.gather(*workers.values(), return_exceptions=True)
 
     async def run(self) -> None:
         try:
@@ -258,6 +260,8 @@ class Service(Generic[_T_RpcServiceProtocol, _T_ApiProtocol, _T_RpcApiProtocol])
                 self._log.info("Cancelling reconnect task")
                 if self._connect_peers_task is not None:
                     self._connect_peers_task.cancel()
+                    await asyncio.gather(self._connect_peers_task, return_exceptions=True)
+                    self._connect_peers_task = None
                 self._log.info("Closing connections")
                 self._server.close_all()
 

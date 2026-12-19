@@ -527,11 +527,28 @@ class FarmerAPI:
                     )
                 )
 
+            staking_started = time.monotonic()
             response = await peer.call_api(FullNodeAPI.request_stakings, farmer_protocol.RequestStakings(
                 public_keys=self.farmer.get_public_keys(), height=None, blocks=None
             ))
+            staking_elapsed = time.monotonic() - staking_started
             if response is None:
+                self.farmer.log.warning(
+                    "Staking query timed out for signage point %s after %.3fs",
+                    new_signage_point.challenge_chain_sp.hex(), staking_elapsed,
+                )
+                # Do not retain a failed request as a successfully dispatched SP.
+                outstanding = self.farmer.sps.get(new_signage_point.challenge_chain_sp)
+                if outstanding is not None and new_signage_point in outstanding:
+                    outstanding.remove(new_signage_point)
+                if outstanding == []:
+                    del self.farmer.sps[new_signage_point.challenge_chain_sp]
                 return
+            if staking_elapsed > 1:
+                self.farmer.log.warning(
+                    "Slow staking query for signage point %s: %.3fs",
+                    new_signage_point.challenge_chain_sp.hex(), staking_elapsed,
+                )
 
             message = harvester_protocol.NewSignagePointHarvester(
                 new_signage_point.challenge_hash,

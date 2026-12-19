@@ -2244,6 +2244,7 @@ class FullNode:
         timelords.
         """
         receive_time = time.time()
+        unfinished_started = time.monotonic()
 
         if block.prev_header_hash != self.constants.GENESIS_CHALLENGE and not self.blockchain.contains_block(
                 block.prev_header_hash
@@ -2298,12 +2299,16 @@ class FullNode:
         npc_result: Optional[NPCResult] = None
         pre_validation_time = None
 
+        lock_started = time.monotonic()
         async with self.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.high):
+            header_lock_wait = time.monotonic() - lock_started
+            staking_started = time.monotonic()
             difficulty_coeff = await self.blockchain.get_farmer_difficulty_coeff(
                 block.reward_chain_block.proof_of_space.farmer_public_key,
                 uint32(prev_b.height if prev_b is not None else 0),
                 parent_hash=block.prev_header_hash,
             )
+            staking_elapsed = time.monotonic() - staking_started
             start_header_time = time.monotonic()
             _, header_error = await self.blockchain.validate_unfinished_block_header(block, difficulty_coeff)
             if header_error is not None:
@@ -2342,7 +2347,9 @@ class FullNode:
             ):
                 raise ConsensusError(Err.BAD_AGGREGATE_SIGNATURE)
 
+        lock_started = time.monotonic()
         async with self.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.high):
+            body_lock_wait = time.monotonic() - lock_started
             # TODO: pre-validate VDFs outside of lock
             validation_start = time.monotonic()
             validate_result = await self.blockchain.validate_unfinished_block(block, npc_result, difficulty_coeff)
@@ -2391,6 +2398,12 @@ class FullNode:
                 f"validation time: {validation_time:0.4f} seconds, {pre_validation_log}"
                 f"cost: {block.transactions_info.cost if block.transactions_info else 'None'} {iteration_context}"
             )
+            self.log.info(
+                "Farmed candidate processing: total=%.3fs header_lock_wait=%.3fs "
+                "staking=%.3fs body_lock_wait=%.3fs block=%s",
+                time.monotonic() - unfinished_started, header_lock_wait, staking_elapsed,
+                body_lock_wait, block_hash.hex(),
+            )
         else:
             percent_full_str = (
                 (
@@ -2433,7 +2446,9 @@ class FullNode:
             assert block.reward_chain_block.reward_chain_sp_vdf is not None
             rc_prev = block.reward_chain_block.reward_chain_sp_vdf.challenge
 
+        broadcast_started = time.monotonic()
         scheduling_coefficient = await self._candidate_scheduling_coefficient(block, difficulty_coeff)
+        scheduling_elapsed = time.monotonic() - broadcast_started
         timelord_request = timelord_protocol.NewUnfinishedBlockTimelord(
             block.reward_chain_block,
             difficulty,
@@ -2468,6 +2483,12 @@ class FullNode:
         peer_id: Optional[bytes32] = None if peer is None else peer.peer_node_id
         await self.server.send_to_all_if([msg], NodeType.FULL_NODE, old_clients, peer_id)
         await self.server.send_to_all_if([msg2], NodeType.FULL_NODE, new_clients, peer_id)
+        if farmed_block:
+            self.log.info(
+                "Farmed candidate broadcast: total=%.3fs scheduling=%.3fs broadcast=%.3fs block=%s",
+                time.monotonic() - unfinished_started, scheduling_elapsed,
+                time.monotonic() - broadcast_started - scheduling_elapsed, block_hash.hex(),
+            )
 
         self._state_changed(
             "unfinished_block",

@@ -407,11 +407,13 @@ class CandidateHeightTest(unittest.IsolatedAsyncioTestCase):
         rc_sp = VDFInfo(parent.reward_infusion_new_challenge, uint64(1),
                         ClassgroupElement.get_default_element())
         cc_sp = rc_sp.replace(challenge=CONSTANTS.GENESIS_CHALLENGE)
+        candidates = {}
         store = SimpleNamespace(
             get_signage_point=Mock(return_value=SignagePoint(cc_sp, None, rc_sp, None)),
             finished_sub_slots=[], get_finished_sub_slots=Mock(return_value=[]),
-            add_candidate_block=Mock(), previous_generator=None,
-            candidate_signing_peers={},
+            add_candidate_block=lambda quality, height, block: candidates.update({quality: (height, block)}),
+            get_candidate_block=candidates.get, previous_generator=None,
+            candidate_signing_peers={}, candidate_backup_blocks={},
         )
         chain = SimpleNamespace(
             get_peak=lambda: peak,
@@ -437,12 +439,17 @@ class CandidateHeightTest(unittest.IsolatedAsyncioTestCase):
             pool_target=PoolTarget(std_hash(b"pool"), uint32(0)),
             pool_signature=G2Element(), include_signature_source_data=False,
         )
-        peer = SimpleNamespace(send_message=AsyncMock(), peer_node_id=std_hash(b"candidate-farmer"))
+        peer = SimpleNamespace(send_message=AsyncMock(return_value=True), peer_node_id=std_hash(b"candidate-farmer"))
         with patch.object(node_api, "verify_and_get_quality_string", return_value=QUALITY), patch.object(
             node_api, "create_unfinished_block", return_value=SimpleNamespace(
-                foliage=genesis.foliage, is_transaction_block=lambda: False),
+                foliage=genesis.foliage, prev_header_hash=parent.header_hash, is_transaction_block=lambda: False),
         ) as create:
             await api.declare_proof_of_space(request, peer)
+            first_candidate = candidates[QUALITY][1]
+            await api.declare_proof_of_space(request, peer)
+        self.assertIs(first_candidate, candidates[QUALITY][1])
+        create.assert_called_once()
+        peer.send_message.assert_awaited_once()
         chain.get_farmer_difficulty_coeff.assert_awaited_once_with(
             PK, parent.height, parent_hash=parent.header_hash
         )

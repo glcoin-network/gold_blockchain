@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
+import asyncio
 from decimal import Decimal
 from pathlib import Path
 import tempfile
@@ -149,6 +150,60 @@ class BranchCoefficientTest(unittest.IsolatedAsyncioTestCase):
                 await old.get_farmer_difficulty_coeff(PK, uint32(6)),
                 await self.coefficient(chain, branch),
             )
+
+    async def test_rolling_batch_matches_legacy_at_every_window_boundary(self):
+        chain = self.chains["a"]
+        old = legacy_class().__new__(legacy_class())
+        old.__dict__.update(chain.__dict__)
+        other_pk = self.records[self.maps["a"][4]].farmer_public_key
+        keys = [PK, other_pk, PK]
+        for height in range(7):
+            expected = [await old.get_farmer_difficulty_coeff(pk, uint32(height)) for pk in keys]
+            actual = await chain.get_farmer_staking_coefficients(keys, uint32(height))
+            self.assertEqual(actual, expected, f"height {height}")
+            self.assertEqual([
+                await chain.get_farmer_difficulty_coeff(pk, uint32(height)) for pk in keys
+            ], expected)
+        # Once warm, both same-parent validation and overlapping batches
+        # must reuse the history without walking the previous blocks again.
+        with patch.object(chain, "get_block_record_from_db", wraps=chain.get_block_record_from_db) as reads:
+            await asyncio.gather(*[
+                chain.get_farmer_staking_coefficients(keys, uint32(6)) for _ in range(4)
+            ])
+            self.assertEqual(reads.await_count, 4)
+
+    async def test_rolling_cache_does_not_cross_same_height_reorg(self):
+        chain = self.chains["a"]
+        old_coefficient = await self.coefficient(chain, "a")
+        self.assertEqual(
+            await chain.get_farmer_staking_coefficients([PK]),
+            [old_coefficient],
+        )
+        # Switch both the height map and coin database just as a committed reorg does.
+        chain.height_to_hash = self.maps["b"].get
+        chain.coin_store = self.chains["b"].coin_store
+        expected = await self.coefficient(self.chains["b"], "b")
+        self.assertEqual(await chain.get_farmer_staking_coefficients([PK]), [expected])
+        self.assertEqual(await self.coefficient(chain, "b"), expected)
+        self.assertEqual(
+            await self.coefficient(chain, "a"),
+            old_coefficient,
+        )
+
+    async def test_batch_retries_if_canonical_parent_changes_during_coin_read(self):
+        chain = self.chains["a"]
+        first_store = chain.coin_store
+        expected = await self.coefficient(self.chains["b"], "b")
+        original = first_store.get_unspent_amounts_at_heights
+
+        async def switched(requests):
+            amounts = await original(requests)
+            chain.height_to_hash = self.maps["b"].get
+            chain.coin_store = self.chains["b"].coin_store
+            return amounts
+
+        with patch.object(first_store, "get_unspent_amounts_at_heights", side_effect=switched):
+            self.assertEqual(await chain.get_farmer_staking_coefficients([PK]), [expected])
 
     async def test_network_space_uses_ancestor_on_requested_branch(self):
         parent = self.records[self.maps["b"][6]]

@@ -6,6 +6,7 @@ import enum
 import logging
 import time
 import traceback
+from collections import OrderedDict
 from concurrent.futures import Executor
 from concurrent.futures.process import ProcessPoolExecutor
 from decimal import Decimal
@@ -92,6 +93,14 @@ class BlockchainMutexPriority(enum.IntEnum):
     # lower values are higher priority
     low = 1
     high = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class _FarmerHistory:
+    # The first record is the exclusive start of the staking window.
+    records: Tuple[BlockRecord, ...]
+    counts: Dict[bytes, int]
+    network_space: uint128
 
 
 class Blockchain(BlockchainInterface):
@@ -1246,6 +1255,92 @@ class Blockchain(BlockchainInterface):
                 amounts[coin_id] = addition.coin.amount
         return uint64(sum(amounts.values()))
 
+    async def _canonical_farmer_history(self, peak: BlockRecord) -> _FarmerHistory:
+        """Share immutable, parent-hash-specific history between farmers and validators."""
+        cache: OrderedDict[bytes32, _FarmerHistory] = self.__dict__.setdefault(
+            "_farmer_history_cache", OrderedDict()
+        )
+        window_start = max(1, peak.height - self.constants.STAKING_ESTIMATE_BLOCK_RANGE)
+        cached = cache.get(peak.header_hash)
+        if cached is not None:
+            cache.move_to_end(peak.header_hash)
+            return cached
+
+        previous = cache.get(peak.prev_hash)
+        if previous is not None and previous.records[-1].height + 1 == peak.height:
+            records = previous.records + (peak,)
+            counts = previous.counts.copy()
+            if peak.height > window_start:
+                farmer = bytes(peak.farmer_public_key)
+                counts[farmer] = counts.get(farmer, 0) + 1
+            if records[0].height < window_start:
+                # The previous first counted block is now the exclusive boundary.
+                farmer = bytes(records[1].farmer_public_key)
+                counts[farmer] -= 1
+                if counts[farmer] == 0:
+                    del counts[farmer]
+                records = records[1:]
+        else:
+            reverse_records = [peak]
+            counts = {}
+            current = peak
+            while current.height > window_start:
+                farmer = bytes(current.farmer_public_key)
+                counts[farmer] = counts.get(farmer, 0) + 1
+                previous_record = await self.get_block_record_from_db(current.prev_hash)
+                if previous_record is None or previous_record.height != current.height - 1:
+                    raise ValueError(f"Missing coefficient history before {current.header_hash.hex()}")
+                reverse_records.append(previous_record)
+                current = previous_record
+            records = tuple(reversed(reverse_records))
+
+        network_space = (
+            self._network_space_from_records(peak, records[0]) if peak.height > 1 else uint128(0)
+        )
+        history = _FarmerHistory(records, counts, network_space)
+        # Temporary pre-validation records never populate this cache. A reorg
+        # cannot turn a same-height sibling into a cache hit.
+        if self.height_to_hash(peak.height) == peak.header_hash:
+            cache[peak.header_hash] = history
+            cache.move_to_end(peak.header_hash)
+            while len(cache) > 8:
+                cache.popitem(last=False)
+        return history
+
+    async def get_farmer_staking_coefficients(
+        self, farmer_public_keys: List[G1Element], height: Optional[uint32] = None
+    ) -> List[Decimal]:
+        """Resolve one canonical parent and batch all farmer balance lookups."""
+        if not farmer_public_keys:
+            return []
+        for _ in range(3):
+            peak_height = self._peak_height if height is None else height
+            if peak_height is None or peak_height <= 1:
+                return [Decimal(20)] * len(farmer_public_keys)
+            parent_hash = self.height_to_hash(peak_height)
+            if parent_hash is None:
+                raise ValueError(f"Missing coefficient parent at height {peak_height}")
+            peak = await self.get_block_record_from_db(parent_hash)
+            if peak is None:
+                raise ValueError(f"Missing coefficient parent {parent_hash.hex()}")
+            history = await self._canonical_farmer_history(peak)
+            if self.height_to_hash(peak_height) != parent_hash:
+                continue
+            puzzle_hashes = [create_puzzlehash_for_pk(pk) for pk in farmer_public_keys]
+            stakes = await self.coin_store.get_unspent_amounts_at_heights(
+                {ph: [peak_height] for ph in puzzle_hashes}
+            )
+            if self.height_to_hash(peak_height) != parent_hash:
+                continue
+            return [
+                self._farmer_difficulty_coeff_from_values(
+                    history.network_space, stakes[ph][peak_height],
+                    history.counts.get(bytes(pk), 0), peak_height,
+                )
+                for pk, ph in zip(farmer_public_keys, puzzle_hashes)
+            ]
+        raise ValueError("Chain changed while calculating farmer staking coefficients")
+
     async def get_farmer_difficulty_coeff(
         self,
         farmer_public_key: G1Element,
@@ -1281,6 +1376,13 @@ class Blockchain(BlockchainInterface):
             peak = await self.get_block_record_from_db(header_hash)
             if peak is None:
                 raise ValueError(f"Missing coefficient parent {header_hash.hex()}")
+
+        if blocks is None and peak is not None and self.height_to_hash(peak.height) == peak.header_hash:
+            history = await self._canonical_farmer_history(peak)
+            staking = await self.get_peak_farmer_staking(farmer_public_key, peak, additional_blocks)
+            return self._farmer_difficulty_coeff_from_values(
+                history.network_space, staking, history.counts.get(bytes(farmer_public_key), 0), peak_height
+            )
 
         if blocks is None:
             curr: Optional[BlockRecord] = peak

@@ -63,6 +63,7 @@ from chia.types.transaction_queue_entry import TransactionQueueEntry
 from chia.types.unfinished_block import UnfinishedBlock
 from chia.util.api_decorators import api_request
 from chia.util.db_wrapper import SQLITE_MAX_VARIABLE_NUMBER
+from chia.util.errors import ConsensusError, Err
 from chia.util.full_block_utils import header_block_from_block
 from chia.util.generator_tools import get_block_header, tx_removals_and_additions
 from chia.util.hash import std_hash
@@ -627,9 +628,21 @@ class FullNodeAPI:
     ) -> Optional[Message]:
         if self.full_node.sync_store.get_sync_mode():
             return None
-        await self.full_node.add_unfinished_block(
-            respond_unfinished_block.unfinished_block, peer, block_bytes=respond_unfinished_block_bytes
-        )
+        block = respond_unfinished_block.unfinished_block
+        try:
+            await self.full_node.add_unfinished_block(block, peer, block_bytes=respond_unfinished_block_bytes)
+        except ConsensusError as error:
+            if error.code != Err.UNKNOWN_UNSPENT:
+                raise
+            # A relayed candidate can fail against our coin view. Reject it without losing the relay.
+            self.log.warning(
+                "Rejected unfinished block: error=%s reward_hash=%s tx_foliage_hash=%s parent_hash=%s peer=%s",
+                error.code.name,
+                block.reward_chain_block.get_hash().hex(),
+                block.foliage.foliage_transaction_block_hash,
+                block.prev_header_hash.hex(),
+                peer.peer_info,
+            )
         return None
 
     @api_request(peer_required=True)

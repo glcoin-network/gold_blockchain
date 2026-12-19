@@ -1230,6 +1230,7 @@ class FullNode:
 
         self.sync_store.set_long_sync(True)
         self.log.debug("long sync started")
+        fork_point: Optional[uint32] = None
         try:
             self.log.info("Starting to perform sync.")
 
@@ -1271,7 +1272,12 @@ class FullNode:
                         timeout=10,
                     )
                 )
-            for i, target_peak_response in enumerate(await asyncio.gather(*coroutines)):
+            for i, target_peak_response in enumerate(await asyncio.gather(*coroutines, return_exceptions=True)):
+                if isinstance(target_peak_response, Exception):
+                    self.log.warning(
+                        "Peak probe failed via %s: %s", peers[i].get_peer_logging(), target_peak_response
+                    )
+                    continue
                 if (
                     isinstance(target_peak_response, RespondBlock)
                     and target_peak_response.block.header_hash == target_peak.header_hash
@@ -1289,15 +1295,19 @@ class FullNode:
             async with self.blockchain.priority_mutex.acquire(priority=BlockchainMutexPriority.high):
                 await self.blockchain.warmup(fork_point)
                 await self.sync_from_fork_point(fork_point, target_peak.height, target_peak.header_hash, summaries)
+            self.log.info("Long sync reached target height %s hash %s", target_peak.height, target_peak.header_hash)
         except asyncio.CancelledError:
-            self.log.warning("Syncing failed, CancelledError")
+            self.log.info("Long sync cancelled")
+            raise
         except Exception as e:
             tb = traceback.format_exc()
             self.log.error(f"Error with syncing: {type(e)}{tb}")
         finally:
             if self._shut_down:
-                return None
-            await self._finish_sync()
+                self.sync_store.set_long_sync(False)
+                self.sync_store.set_sync_mode(False)
+            else:
+                await self._finish_sync(fork_point)
 
     async def request_validate_wp(
             self, peak_header_hash: bytes32, peak_height: uint32, peak_weight: uint128
@@ -1393,45 +1403,41 @@ class FullNode:
         async def fetch_block_batches(
                 batch_queue: asyncio.Queue[Optional[Tuple[WSGoldConnection, List[FullBlock]]]]
         ) -> None:
-            start_height, end_height = 0, 0
-            new_peers_with_peak: List[WSGoldConnection] = peers_with_peak[:]
-            cancelled = False
-            try:
-                # block request ranges are *inclusive*, this requires some
-                # gymnastics of this range (+1 to make it exclusive, like normal
-                # ranges) and then -1 when forming the request message
-                for start_height in range(fork_point_height, target_peak_sb_height + 1, batch_size):
-                    end_height = min(target_peak_sb_height, start_height + batch_size - 1)
-                    request = RequestBlocks(uint32(start_height), uint32(end_height), True)
-                    fetched = False
-                    for peer in random.sample(new_peers_with_peak, len(new_peers_with_peak)):
+            # Request ranges are inclusive. Refresh sources after failed requests
+            # as well as successful batches, including peers that joined mid-request.
+            for start_height in range(fork_point_height, target_peak_sb_height + 1, batch_size):
+                end_height = min(target_peak_sb_height, start_height + batch_size - 1)
+                attempted: Set[bytes32] = set()
+                fetched = False
+                while not fetched:
+                    self.sync_store.peers_changed.clear()
+                    sources = [
+                        peer for peer in self.get_peers_with_peak(peak_hash)
+                        if not peer.closed and peer.peer_node_id not in attempted
+                    ]
+                    if not sources:
+                        raise RuntimeError(f"failed fetching {start_height} to {end_height} from peers")
+                    for peer in random.sample(sources, len(sources)):
+                        attempted.add(peer.peer_node_id)
                         if peer.closed:
                             continue
                         try:
-                            blocks = await self._fetch_sync_blocks(peer, request.start_height, request.end_height)
+                            blocks = await self._fetch_sync_blocks(peer, uint32(start_height), uint32(end_height))
                         except ValueError:
                             self.log.exception("Invalid block response from %s", peer.get_peer_logging())
                             await peer.close(600)
+                            continue
+                        except (asyncio.TimeoutError, ConnectionError, OSError) as error:
+                            self.log.warning(
+                                "Block download %s-%s failed via %s: %s; trying another source",
+                                start_height, end_height, peer.get_peer_logging(), error,
+                            )
                             continue
                         if blocks is not None:
                             await batch_queue.put((peer, blocks))
                             fetched = True
                             break
-                    if fetched is False:
-                        self.log.error(f"failed fetching {start_height} to {end_height} from peers")
-                        return
-                    if self.sync_store.peers_changed.is_set():
-                        new_peers_with_peak = self.get_peers_with_peak(peak_hash)
-                        self.sync_store.peers_changed.clear()
-            except asyncio.CancelledError:
-                cancelled = True
-                raise
-            except Exception as e:
-                self.log.error(f"Exception fetching {start_height} to {end_height} from peer {e}")
-            finally:
-                # finished signal with None
-                if not cancelled:
-                    await batch_queue.put(None)
+            await batch_queue.put(None)
 
         async def validate_block_batches(
                 inner_batch_queue: asyncio.Queue[Optional[Tuple[WSGoldConnection, List[FullBlock]]]]
@@ -1509,6 +1515,11 @@ class FullNode:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(fetch_task, validate_task, return_exceptions=True)
+
+        if self.blockchain.height_to_hash(target_peak_sb_height) != peak_hash:
+            raise RuntimeError(
+                f"Sync target {target_peak_sb_height} hash {peak_hash} is not on the canonical chain"
+            )
 
     def get_peers_with_peak(self, peak_hash: bytes32) -> List[WSGoldConnection]:
         peer_ids: Set[bytes32] = self.sync_store.get_peers_that_have_peak([peak_hash])
@@ -1683,12 +1694,12 @@ class FullNode:
             )
         return True, agg_state_change_summary, None
 
-    async def _finish_sync(self) -> None:
+    async def _finish_sync(self, fork_height: Optional[uint32] = None) -> None:
         """
         Finalize sync by setting sync mode to False, clearing all sync information, and adding any final
         blocks that we have finalized recently.
         """
-        self.log.info("long sync done")
+        self.log.info("Long sync round ended")
         self.sync_store.set_long_sync(False)
         self.sync_store.set_sync_mode(False)
         self._state_changed("sync_mode")
@@ -1700,14 +1711,16 @@ class FullNode:
             peak_fb: Optional[FullBlock] = await self.blockchain.get_full_peak()
             if peak_fb is not None:
                 assert peak is not None
-                state_change_summary = StateChangeSummary(peak, uint32(max(peak.height - 1, 0)), [], [], [], [])
+                notification_fork = max(peak.height - 1, 0) if fork_height is None else min(fork_height, peak.height)
+                state_change_summary = StateChangeSummary(peak, uint32(notification_fork), [], [], [], [])
                 ppp_result: PeakPostProcessingResult = await self.peak_post_processing(
                     peak_fb, state_change_summary, None
                 )
                 await self.peak_post_processing_2(peak_fb, None, state_change_summary, ppp_result)
 
-        if peak is not None and self.weight_proof_handler is not None:
-            await self.weight_proof_handler.get_proof_of_weight(peak.header_hash)
+        # Proofs are served on demand by request_proof_of_weight. Building one
+        # here keeps the sync task active and prevents automatic retry on failure.
+        if peak is not None:
             self._state_changed("block")
 
     def has_valid_pool_sig(self, block: Union[UnfinishedBlock, FullBlock]) -> bool:

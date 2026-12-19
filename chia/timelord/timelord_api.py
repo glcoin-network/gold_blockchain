@@ -176,7 +176,7 @@ class TimelordAPI:
                         previous.reward_chain_block.total_iters,
                     )
                     return None
-                sp_iters, ip_iters = iters_from_block(
+                _, ip_iters = iters_from_block(
                     self.timelord.constants,
                     new_unfinished_block.reward_chain_block,
                     self.timelord.last_state.get_sub_slot_iters(),
@@ -188,7 +188,7 @@ class TimelordAPI:
                 log.warning("Cannot schedule candidate %s: invalid iteration context: %s", reward_hash.hex(), error)
                 return None
             last_ip_iters = self.timelord.last_state.get_last_ip()
-            if sp_iters > ip_iters:
+            if self.timelord._is_future_overflow_candidate(new_unfinished_block, ip_iters):
                 self.timelord.overflow_blocks.append(new_unfinished_block)
                 log.debug(f"Overflow unfinished block, total {self.timelord.total_unfinished}")
             elif ip_iters > last_ip_iters:
@@ -201,7 +201,11 @@ class TimelordAPI:
                         self.timelord.iters_to_submit[Chain.INFUSED_CHALLENGE_CHAIN].append(new_block_iters)
                     self.timelord.iteration_to_proof_type[new_block_iters] = IterationType.INFUSION_POINT
                     self.timelord.total_unfinished += 1
-                    log.debug(f"Non-overflow unfinished block, total {self.timelord.total_unfinished}")
+                    log.debug(
+                        "Scheduled candidate %s at height %s, relative IP %s, signed total iters %s",
+                        reward_hash.hex(), self.timelord.get_height(), new_block_iters,
+                        new_unfinished_block.reward_chain_block.total_iters,
+                    )
 
     @api_request()
     async def request_compact_proof_of_time(self, vdf_info: timelord_protocol.RequestCompactProofOfTime):

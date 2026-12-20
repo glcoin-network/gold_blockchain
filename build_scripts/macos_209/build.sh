@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+phase="$1"
+arch="$2"
+source_dir="$PWD"
+scripts="$source_dir/build_scripts/macos_209"
+scratch="$RUNNER_TEMP/gold-macos"
+release="$RUNNER_TEMP/gold-macos-release"
+backend="$scratch/dist/daemon"
+mkdir -p "$scratch" "$release"
+
+case "$arch" in
+    arm64) machine=arm64 ;;
+    x64) machine=x86_64 ;;
+    *) exit 2 ;;
+esac
+test "$(uname -m)" = "$machine"
+
+case "$phase" in
+dependencies)
+    python -m pip install pip==24.3.1 setuptools==69.5.1 wheel==0.45.1 \
+        maturin==1.7.8 pyinstaller==6.7.0 pyinstaller-hooks-contrib==2024.6
+    rustup toolchain install 1.85.1 --profile minimal
+    git init "$scratch/gold_rs"
+    git -C "$scratch/gold_rs" fetch --depth 1 https://github.com/glcoin-network/gold_rs.git e771838ee4cf255d622c1dac0f372ec541aeaa2b
+    git -C "$scratch/gold_rs" checkout --detach FETCH_HEAD
+    maturin build --release --locked --manifest-path "$scratch/gold_rs/wheel/Cargo.toml" \
+        --interpreter "$(command -v python)" --out "$scratch/wheels"
+    python -m pip install --no-deps "$scratch"/wheels/*.whl
+    python -m pip install --no-build-isolation -c "$scripts/constraints.txt" .
+    python -m pip check
+    python -c 'import gold_rs, chia_rs, chiapos, chiavdf; from importlib.metadata import version; assert version("gold-blockchain") == "2.0.9"'
+    ;;
+freeze)
+    GOLD_SOURCE="$source_dir" python -m PyInstaller --clean --noconfirm \
+        --distpath "$scratch/dist" --workpath "$scratch/pyinstaller" "$scripts/backend.spec"
+    test "$("$backend/gold" version)" = 2.0.9
+    ;;
+package)
+    curl --fail --location --retry 3 \
+        https://github.com/glcoin-network/gold_blockchain/releases/download/v2.0.9/gold-blockchain_2.0.9_amd64.deb \
+        -o "$scratch/frontend.deb"
+    printf '%s  %s\n' e003be02f1fc0822a01aa043c740c92a4ea48e6cac5e91e61feaa80fd28952ac "$scratch/frontend.deb" | shasum -a 256 -c -
+    member="$(ar -t "$scratch/frontend.deb" | grep '^data\.tar')"
+    ar -p "$scratch/frontend.deb" "$member" > "$scratch/$member"
+    tar -xOf "$scratch/$member" ./opt/gold-gui/resources/app.asar > "$scratch/app.asar"
+    printf '%s  %s\n' f09e0fa9d19798cb4829a27e15ebfcc3d181a6077060d718bb2026324f461962 "$scratch/app.asar" | shasum -a 256 -c -
+    electron=electron-v30.0.9-darwin-"$arch".zip
+    curl --fail --location --retry 3 "https://github.com/electron/electron/releases/download/v30.0.9/$electron" -o "$scratch/$electron"
+    curl --fail --location --retry 3 https://github.com/electron/electron/releases/download/v30.0.9/SHASUMS256.txt -o "$scratch/SHASUMS256.txt"
+    (cd "$scratch" && grep "  $electron\$" SHASUMS256.txt | shasum -a 256 -c -)
+    mkdir -p "$scratch/electron" "$scratch/dmg"
+    ditto -x -k "$scratch/$electron" "$scratch/electron"
+    python "$scripts/assemble.py" "$scratch/electron/Electron.app" "$scratch/dmg/Gold.app" \
+        "$scratch/app.asar" "$source_dir/chia-blockchain-gui/packages/gui/src/assets/img/gold.icns"
+    app="$scratch/dmg/Gold.app"
+    ditto "$backend" "$app/Contents/Resources/app.asar.unpacked/daemon"
+    xattr -cr "$app"
+    codesign --force --deep --sign - --timestamp=none "$app"
+    codesign --verify --deep --strict "$app"
+    test "$("$app/Contents/Resources/app.asar.unpacked/daemon/gold" version)" = 2.0.9
+    ln -s /Applications "$scratch/dmg/Applications"
+    hdiutil create -fs HFS+ -srcfolder "$scratch/dmg" -volname "Gold Blockchain 2.0.9" \
+        -format UDZO "$release/gold-blockchain-2.0.9-$arch.dmg"
+
+    stage="$scratch/pkg"
+    mkdir -p "$stage/usr/local/bin" "$stage/usr/local/lib/gold-blockchain" "$stage/usr/local/share/doc/gold-blockchain-cli"
+    ditto "$backend" "$stage/usr/local/lib/gold-blockchain/daemon"
+    install -m 644 LICENSE "$stage/usr/local/share/doc/gold-blockchain-cli/LICENSE"
+    printf '%s\n' '#!/bin/sh' 'exec /usr/local/lib/gold-blockchain/daemon/gold "$@"' > "$stage/usr/local/bin/gold"
+    chmod 755 "$stage/usr/local/bin/gold"
+    pkgbuild --root "$stage" --identifier net.glcoin.blockchain.cli --version 2.0.9 \
+        --install-location / --ownership recommended "$release/gold-blockchain-cli-2.0.9-$arch.pkg"
+    ;;
+*) exit 2 ;;
+esac

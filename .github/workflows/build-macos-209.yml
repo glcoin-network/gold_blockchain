@@ -1,0 +1,60 @@
+name: Gold 2.0.9 macOS packages
+on:
+  push:
+    branches: [codex/macos-2.0.9-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      PYTHONUNBUFFERED: '1'
+      CARGO_BUILD_JOBS: '3'
+      RUSTUP_TOOLCHAIN: '1.85.1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          architecture: ${{ matrix.arch }}
+      - name: Build and test native dependencies
+        run: bash build_scripts/macos_209/build.sh dependencies '${{ matrix.arch }}'
+      - name: Run farming regression tests
+        env:
+          GOLD_TEST_REAL_IMPORTS: '1'
+        run: |
+          python -m unittest \
+            chia._tests.timelord.test_farming_performance \
+            chia._tests.timelord.test_fork_coefficient \
+            chia._tests.timelord.test_candidate_refresh \
+            chia._tests.timelord.test_iteration_consistency \
+            chia._tests.timelord.test_peak_recovery \
+            chia._tests.timelord.test_overflow_scheduling
+      - name: Freeze native Gold services
+        run: bash build_scripts/macos_209/build.sh freeze '${{ matrix.arch }}'
+      - name: Assemble GUI DMG and CLI PKG
+        run: bash build_scripts/macos_209/build.sh package '${{ matrix.arch }}'
+      - name: Verify packages
+        run: python build_scripts/macos_209/verify.py '${{ matrix.arch }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gold-macos-2.0.9-${{ matrix.arch }}
+          path: ${{ runner.temp }}/gold-macos-release/
+          if-no-files-found: error
+          compression-level: 0

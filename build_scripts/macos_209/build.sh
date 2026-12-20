@@ -25,10 +25,22 @@ dependencies)
     git init "$scratch/gold_rs"
     git -C "$scratch/gold_rs" fetch --depth 1 https://github.com/glcoin-network/gold_rs.git e771838ee4cf255d622c1dac0f372ec541aeaa2b
     git -C "$scratch/gold_rs" checkout --detach FETCH_HEAD
+    if [[ "$arch" == x64 ]]; then
+        # Upstream BLST fix: make runtime-switch assembly labels private on Mach-O.
+        cargo fetch --locked --manifest-path "$scratch/gold_rs/wheel/Cargo.toml"
+        blst="$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -type d -name 0d46eef -print -quit)"
+        test "$(git -C "$blst" rev-parse HEAD)" = 0d46eefa45fc1e57aceb42bba0e84eab3a7a9725
+        curl --fail --location --retry 3 https://github.com/supranational/blst/commit/77c724441dfcf4e9ca3cb61db1aa103167835b6f.patch \
+            -o "$scratch/blst-macos.patch"
+        git -C "$blst" apply "$scratch/blst-macos.patch"
+        for generator in "$blst"/src/asm/*-x86_64.pl; do
+            perl "$generator" macosx > "$blst/build/mach-o/$(basename "$generator" .pl).s"
+        done
+    fi
     maturin build --release --locked --manifest-path "$scratch/gold_rs/wheel/Cargo.toml" \
         --interpreter "$(command -v python)" --out "$scratch/wheels"
     python -m pip install --no-deps "$scratch"/wheels/*.whl
-    python -m pip install --no-build-isolation -c "$scripts/constraints.txt" .
+    python -m pip install -c "$scripts/constraints.txt" .
     python -m pip check
     python -c 'import gold_rs, chia_rs, chiapos, chiavdf; from importlib.metadata import version; assert version("gold-blockchain") == "2.0.9"'
     ;;

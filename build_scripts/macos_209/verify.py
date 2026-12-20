@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import platform
+import plistlib
 import socket
 import subprocess
 import sys
@@ -39,6 +40,45 @@ def audit_macho(root, expected):
     return count
 
 
+def check_gui(app, state):
+    env = {**os.environ, "GOLD_ROOT": str(state / "mainnet"), "GOLD_KEYS_ROOT": str(state / "keys")}
+    gold = app / "Contents/Resources/app.asar.unpacked/daemon/gold"
+    logfile = state / "gui.log"
+    state.mkdir()
+    with (app / "Contents/Info.plist").open("rb") as stream:
+        info = plistlib.load(stream)
+    assert info["CFBundleShortVersionString"] == "2.0.9"
+    executable = app / "Contents/MacOS" / info["CFBundleExecutable"]
+    with logfile.open("w") as log:
+        proc = subprocess.Popen([str(executable), "--disable-gpu"], env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"GUI exited with status {proc.returncode}")
+                try:
+                    with socket.create_connection(("127.0.0.1", 55524), timeout=1):
+                        print("GUI started the bundled Gold daemon")
+                        return "passed"
+                except OSError:
+                    time.sleep(2)
+            raise RuntimeError("GUI did not start its daemon")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if (state / "mainnet/config/config.yaml").exists():
+                try:
+                    print(run(gold, "stop", "all", "-d", env=env, timeout=60))
+                except subprocess.SubprocessError:
+                    pass
+            print(logfile.read_text(errors="replace")[-12000:])
+
+
 arch = sys.argv[1]
 expected = {"arm64": "arm64", "x64": "x86_64"}[arch]
 assert platform.machine() == expected
@@ -57,6 +97,7 @@ try:
     assert digest(app / "Contents/Resources/app.asar") == "f09e0fa9d19798cb4829a27e15ebfcc3d181a6077060d718bb2026324f461962"
     assert run(app / "Contents/Resources/app.asar.unpacked/daemon/gold", "version") == "2.0.9"
     report["gui_macho_files"] = audit_macho(app, expected)
+    report["gui_daemon_start"] = check_gui(app, temp / "gold-gui-test")
 finally:
     run("hdiutil", "detach", mount)
 
@@ -95,7 +136,7 @@ try:
 finally:
     print(run(gold, "stop", "all", "-d", env=env, timeout=90))
 
-report["gui_frontend"] = "verified released ASAR; interactive GUI not exercised"
+report["gui_frontend"] = "verified released ASAR and GUI daemon launch; interactive wallet actions not exercised"
 report["signing"] = "ad hoc app; unsigned installer; not notarized"
 report["files"] = {path.name: digest(path) for path in (dmg, pkg)}
 (release / f"verification-{arch}.json").write_text(json.dumps(report, indent=2) + "\n")

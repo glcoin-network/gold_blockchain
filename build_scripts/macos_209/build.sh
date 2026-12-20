@@ -73,10 +73,15 @@ with open(filename, "rb") as stream:
 assert actual == checksums[filename], filename
 print(filename, "SHA256 OK")
 ' "$electron")
-    mkdir -p "$scratch/electron" "$scratch/dmg"
-    ditto -x -k "$scratch/$electron" "$scratch/electron"
-    python "$scripts/assemble.py" "$scratch/electron/Electron.app" "$scratch/dmg/Gold.app" \
-        "$scratch/app.asar" "$source_dir/chia-blockchain-gui/packages/gui/src/assets/img/gold.icns"
+    mkdir -p "$scratch/frontend" "$scratch/dmg"
+    printf '%s\n' '{"name":"gold-blockchain","version":"2.0.9","main":"build/electron/main.js"}' > "$scratch/frontend/package.json"
+    npm exec --yes --package=@electron/packager@18.3.6 -- electron-packager \
+        "$scratch/frontend" Gold --platform=darwin --arch="$arch" --electron-version=30.0.9 \
+        --electron-zip-dir="$scratch" --prebuilt-asar="$scratch/app.asar" \
+        --icon="$source_dir/chia-blockchain-gui/packages/gui/src/assets/img/gold.icns" \
+        --app-bundle-id=net.glcoin.blockchain --app-version=2.0.9 --build-version=2.0.9 \
+        --out="$scratch/packager" --overwrite
+    mv "$scratch/packager/Gold-darwin-$arch/Gold.app" "$scratch/dmg/Gold.app"
     app="$scratch/dmg/Gold.app"
     ditto "$backend" "$app/Contents/Resources/app.asar.unpacked/daemon"
     xattr -cr "$app"

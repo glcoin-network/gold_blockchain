@@ -22,23 +22,25 @@ dependencies)
     python -m pip install pip==24.3.1 setuptools==69.5.1 wheel==0.45.1 \
         maturin==1.7.8 pyinstaller==6.7.0 pyinstaller-hooks-contrib==2024.6
     rustup toolchain install 1.85.1 --profile minimal
-    git init "$scratch/gold_rs"
-    git -C "$scratch/gold_rs" fetch --depth 1 https://github.com/glcoin-network/gold_rs.git e771838ee4cf255d622c1dac0f372ec541aeaa2b
-    git -C "$scratch/gold_rs" checkout --detach FETCH_HEAD
-    if [[ "$arch" == x64 ]]; then
-        # Upstream BLST fix: make runtime-switch assembly labels private on Mach-O.
-        cargo fetch --locked --manifest-path "$scratch/gold_rs/wheel/Cargo.toml"
-        blst="$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -type d -name 0d46eef -print -quit)"
-        test "$(git -C "$blst" rev-parse HEAD)" = 0d46eefa45fc1e57aceb42bba0e84eab3a7a9725
-        curl --fail --location --retry 3 https://github.com/supranational/blst/commit/77c724441dfcf4e9ca3cb61db1aa103167835b6f.patch \
-            -o "$scratch/blst-macos.patch"
-        git -C "$blst" apply "$scratch/blst-macos.patch"
-        for generator in "$blst"/src/asm/*-x86_64.pl; do
-            perl "$generator" macosx > "$blst/build/mach-o/$(basename "$generator" .pl).s"
-        done
+    if ! compgen -G "$scratch/wheels/gold_rs-0.9.0-*.whl" >/dev/null; then
+        git init "$scratch/gold_rs"
+        git -C "$scratch/gold_rs" fetch --depth 1 https://github.com/glcoin-network/gold_rs.git e771838ee4cf255d622c1dac0f372ec541aeaa2b
+        git -C "$scratch/gold_rs" checkout --detach FETCH_HEAD
+        if [[ "$arch" == x64 ]]; then
+            # Upstream BLST fix: make runtime-switch assembly labels private on Mach-O.
+            cargo fetch --locked --manifest-path "$scratch/gold_rs/wheel/Cargo.toml"
+            blst="$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -type d -name 0d46eef -print -quit)"
+            test "$(git -C "$blst" rev-parse HEAD)" = 0d46eefa45fc1e57aceb42bba0e84eab3a7a9725
+            curl --fail --location --retry 3 https://github.com/supranational/blst/commit/77c724441dfcf4e9ca3cb61db1aa103167835b6f.patch \
+                -o "$scratch/blst-macos.patch"
+            git -C "$blst" apply "$scratch/blst-macos.patch"
+            for generator in "$blst"/src/asm/*-x86_64.pl; do
+                perl "$generator" macosx > "$blst/build/mach-o/$(basename "$generator" .pl).s"
+            done
+        fi
+        maturin build --release --locked --manifest-path "$scratch/gold_rs/wheel/Cargo.toml" \
+            --interpreter "$(command -v python)" --out "$scratch/wheels"
     fi
-    maturin build --release --locked --manifest-path "$scratch/gold_rs/wheel/Cargo.toml" \
-        --interpreter "$(command -v python)" --out "$scratch/wheels"
     python -m pip install --no-deps "$scratch"/wheels/*.whl
     python -m pip install -c "$scripts/constraints.txt" .
     python -m pip check
@@ -61,7 +63,16 @@ package)
     electron=electron-v30.0.9-darwin-"$arch".zip
     curl --fail --location --retry 3 "https://github.com/electron/electron/releases/download/v30.0.9/$electron" -o "$scratch/$electron"
     curl --fail --location --retry 3 https://github.com/electron/electron/releases/download/v30.0.9/SHASUMS256.txt -o "$scratch/SHASUMS256.txt"
-    (cd "$scratch" && grep "  $electron\$" SHASUMS256.txt | shasum -a 256 -c -)
+    (cd "$scratch" && python -c '
+import hashlib, pathlib, sys
+filename = sys.argv[1]
+checksums = dict((name.lstrip("*"), checksum) for checksum, name in
+                 (line.split(maxsplit=1) for line in pathlib.Path("SHASUMS256.txt").read_text().splitlines() if line.strip()))
+with open(filename, "rb") as stream:
+    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+assert actual == checksums[filename], filename
+print(filename, "SHA256 OK")
+' "$electron")
     mkdir -p "$scratch/electron" "$scratch/dmg"
     ditto -x -k "$scratch/$electron" "$scratch/electron"
     python "$scripts/assemble.py" "$scratch/electron/Electron.app" "$scratch/dmg/Gold.app" \

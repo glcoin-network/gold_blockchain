@@ -33,8 +33,18 @@ jobs:
         with:
           python-version: '3.11'
           architecture: ${{ matrix.arch }}
+      - uses: actions/cache/restore@v4
+        id: wheel-cache
+        with:
+          path: ${{ runner.temp }}/gold-macos/wheels
+          key: gold-209-macos-py311-${{ matrix.arch }}-e771838-blst77c7244-v1
       - name: Build and test native dependencies
         run: bash build_scripts/macos_209/build.sh dependencies '${{ matrix.arch }}'
+      - uses: actions/cache/save@v4
+        if: steps.wheel-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/gold-macos/wheels
+          key: ${{ steps.wheel-cache.outputs.cache-primary-key }}
       - name: Run farming regression tests
         env:
           GOLD_TEST_REAL_IMPORTS: '1'
@@ -46,8 +56,19 @@ jobs:
             chia._tests.timelord.test_iteration_consistency \
             chia._tests.timelord.test_peak_recovery \
             chia._tests.timelord.test_overflow_scheduling
+      - uses: actions/cache/restore@v4
+        id: backend-cache
+        with:
+          path: ${{ runner.temp }}/gold-macos/dist
+          key: gold-209-macos-backend-py311-${{ matrix.arch }}-e771838-blst77c7244-${{ hashFiles('build_scripts/macos_209/backend.spec', 'build_scripts/macos_209/constraints.txt') }}
       - name: Freeze native Gold services
+        if: steps.backend-cache.outputs.cache-hit != 'true'
         run: bash build_scripts/macos_209/build.sh freeze '${{ matrix.arch }}'
+      - uses: actions/cache/save@v4
+        if: steps.backend-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/gold-macos/dist
+          key: ${{ steps.backend-cache.outputs.cache-primary-key }}
       - name: Assemble GUI DMG and CLI PKG
         run: bash build_scripts/macos_209/build.sh package '${{ matrix.arch }}'
       - name: Verify packages
